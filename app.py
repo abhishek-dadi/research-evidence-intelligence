@@ -1,7 +1,7 @@
-"""Research Evidence Intelligence v3.2: deterministic table coverage + evidence-text checks.
+"""Research Evidence Intelligence: hybrid QA retrieval + deterministic table coverage.
 
 Run from your research-rag-assistant folder:
-    .\\.venv\\Scripts\\python.exe -m streamlit run rag_app_v3_2_coverage.py
+    .\\.venv\\Scripts\\python.exe -m streamlit run app.py
 
 Uses .streamlit/secrets.toml (GEMINI_API_KEY). Text-based PDFs only.
 This prototype checks quoted text against retrieved excerpts; it does NOT prove
@@ -9,6 +9,7 @@ that a scientific claim is true or that retrieval was complete.
 """
 
 import re
+from time import perf_counter
 import unicodedata
 
 import faiss
@@ -21,6 +22,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
 from rei_table_completion import complete_table_findings
+from rei_retrieval import BM25Index, reciprocal_rank_fusion, select_qa_evidence
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 # Keep the model that worked in your previous version.
@@ -139,6 +141,51 @@ def summarize_result_table(page, table, pdf_page, table_number):
     )
 
 
+def qa_table_excerpts(table, summary):
+    """Preserve model groups, class labels and all metric columns for QA.
+
+    Use the existing detected table caption; do not infer a model or dataset
+    from another table. Forward-fill only model labels in grouped tables.
+    Long tables are split at model boundaries, never between related cells.
+    """
+    rows = table.extract()
+    if len(rows) < 2:
+        return []
+    headers = [" ".join(str(x or "").split()) for x in rows[0]]
+    keys = [re.sub(r"[^a-z0-9]", "", x.casefold()) for x in headers]
+    model_idx = next((i for i, x in enumerate(keys) if "model" in x or "method" in x), None)
+    if model_idx is None:
+        return []
+    groups = []
+    active_model = ""
+    lines = []
+    for row in rows[1:]:
+        cells = [" ".join(str(x or "").split()) for x in row]
+        if len(cells) != len(headers):
+            continue
+        if cells[model_idx] and cells[model_idx] != active_model:
+            if lines:
+                groups.append(lines)
+            active_model, lines = cells[model_idx], []
+        if not active_model:
+            continue
+        cells[model_idx] = active_model
+        # Keep each reported field on the same line as its model and class.
+        lines.append(" | ".join(f"{h}={v}" for h, v in zip(headers, cells) if h and v))
+    if lines:
+        groups.append(lines)
+    if not groups:
+        return []
+    prefix = summary.split("\nHEADERS:", 1)[0].replace("[STRUCTURED TABLE", "[QA TABLE")
+    prefix += "\nHEADERS: " + " | ".join(headers) + "\n"
+    # Small tables stay intact so multi-model questions retrieve both rows.
+    # For long tables, keep complete model groups in separate excerpts.
+    all_lines = [line for group in groups for line in group]
+    if len((prefix + "\n".join(all_lines)).split()) <= 360:
+        return [prefix + "\n".join(all_lines)]
+    return [prefix + "\n".join(group) for group in groups]
+
+
 def extract_chunks(uploaded_files):
     """Make normal semantic chunks AND compact result-table excerpts."""
     chunks = []
@@ -150,7 +197,7 @@ def extract_chunks(uploaded_files):
             if len(doc) > 40:
                 raise ValueError(f"{uploaded.name}: maximum 40 pages per PDF")
             for page_number, page in enumerate(doc, start=1):
-                page_text = page.get_text("text", sort=True)
+                page_text = page.get_text("text", sort=False)
                 for passage in make_chunks(page_text):
                     chunks.append({
                         "source": uploaded.name,
@@ -176,6 +223,13 @@ def extract_chunks(uploaded_files):
                             "text": excerpt,
                             "kind": "result_table",
                         })
+                        for qa_excerpt in qa_table_excerpts(table, excerpt):
+                            chunks.append({
+                                "source": uploaded.name,
+                                "page": page_number,
+                                "text": qa_excerpt,
+                                "kind": "qa_table",
+                            })
     return chunks
 
 
@@ -191,19 +245,32 @@ def build_index(chunks):
     return index
 
 
-def find_sources(question, index, chunks, compare=False):
-    """Normal QA uses FAISS; comparisons include all concise model/F1 tables."""
+def find_sources(question, index, chunks, compare=False, bm25=None, hybrid=False):
+    """QA optionally fuses dense and sparse rankings; comparisons are unchanged."""
     search_question = question if not compare else question + " model dataset F1 comparison table"
     vector = get_embedder().encode(
         [search_question], convert_to_numpy=True, normalize_embeddings=True
     ).astype("float32")
-    limit = min(12, len(chunks)) if not compare else len(chunks)
+    limit = min(30 if hybrid else 12, len(chunks)) if not compare else len(chunks)
     scores, indices = index.search(vector, limit)
     ranked = [
         {**chunks[int(idx)], "score": float(score)}
         for idx, score in zip(indices[0], scores[0]) if idx >= 0
     ]
-    if not compare:
+    if not compare and hybrid:
+        if bm25 is None:
+            raise ValueError("Build the BM25 index first.")
+        dense = [(int(idx), float(score)) for idx, score in zip(indices[0], scores[0]) if idx >= 0]
+        sparse = bm25.search(question, limit=30)
+        dense_scores, sparse_scores = dict(dense), dict(sparse)
+        fused = reciprocal_rank_fusion(dense, sparse, limit=60)
+        fused = select_qa_evidence(question, chunks, fused, dense, sparse, bm25)
+        selected = [
+            {**chunks[idx], "score": rrf_score, "score_type": "RRF",
+             "dense_score": dense_scores.get(idx), "bm25_score": sparse_scores.get(idx)}
+            for idx, rrf_score in fused
+        ]
+    elif not compare:
         selected = ranked[:12]
     else:
         # Table coverage is deterministic for this F1 comparison. Semantic
@@ -320,11 +387,20 @@ def check_finding(finding, sources_by_id):
 def show_sources(sources):
     st.subheader("Retrieved excerpts")
     for src in sources:
+        label = (f"RRF {src['score']:.4f}" if src.get("score_type") == "RRF"
+                 else f"similarity {src['score']:.2f}")
         with st.expander(
-            f"[{src['ref']}] {src['source']} | PDF page {src['page']} | "
-            f"similarity {src['score']:.2f}"
+            f"[{src['ref']}] {src['source']} | PDF page {src['page']} | {src.get('kind', 'text')} | {label}"
         ):
-            st.write(src["text"])
+            if src.get("score_type") == "RRF":
+                dense = src["dense_score"]
+                sparse = src["bm25_score"]
+                st.caption("FAISS: " + (f"{dense:.3f}" if dense is not None else "outside candidates")
+                           + " | BM25: " + (f"{sparse:.3f}" if sparse is not None else "outside candidates"))
+            if src.get("kind") in ("qa_table", "result_table"):
+                st.code(src["text"], language=None, wrap_lines=True)
+            else:
+                st.write(src["text"])
 
 
 try:
@@ -350,12 +426,23 @@ if st.button("1. Index uploaded papers", type="primary"):
                 if not chunks:
                     raise ValueError("No selectable text found. Scanned PDFs are unsupported.")
                 index = build_index(chunks)
+                legacy_chunks = [c for c in chunks if c.get("kind") != "qa_table"]
+                # Reuse the normalized vectors instead of embedding twice.
+                keep = [i for i, c in enumerate(chunks) if c.get("kind") != "qa_table"]
+                legacy_vectors = np.ascontiguousarray(np.stack([index.reconstruct(i) for i in keep]), dtype="float32")
+                legacy_index = faiss.IndexFlatIP(legacy_vectors.shape[1])
+                legacy_index.add(legacy_vectors)
+                st.session_state["rag_legacy_chunks"] = legacy_chunks
+                st.session_state["rag_legacy_index"] = legacy_index
+                bm25 = BM25Index(chunks)
+                st.session_state["rag_bm25"] = bm25
                 st.session_state["rag_chunks"] = chunks
                 st.session_state["rag_index"] = index
                 st.session_state["rag_filenames"] = [f.name for f in files]
             table_count = sum(c.get("kind") == "result_table" for c in chunks)
+            qa_count = sum(c.get("kind") == "qa_table" for c in chunks)
             st.success(
-                f"Indexed {len(chunks)} passages ({table_count} table excerpts) "
+                f"Indexed {len(chunks)} passages ({table_count} comparison tables, {qa_count} QA table excerpts) "
                 f"across {len(files)} paper(s)."
             )
         except Exception as exc:
@@ -373,6 +460,11 @@ if files and [f.name for f in files] != indexed_files:
 
 mode = st.radio("Choose task", ["Question answering", "Compare research papers"], horizontal=True)
 compare = mode == "Compare research papers"
+retrieval_mode = "FAISS only (baseline)"
+retrieval_only = False
+if not compare:
+    retrieval_mode = st.radio("QA retrieval method", ["Hybrid (FAISS + BM25 + RRF)", "FAISS only (baseline)"], horizontal=True)
+    retrieval_only = st.checkbox("Inspect retrieval only (no Gemini call)")
 with st.form("analysis_form"):
     default = (
         "Compare the models, datasets and reported F1 scores in these papers. "
@@ -391,10 +483,26 @@ if submitted:
         st.stop()
 
     try:
+        hybrid = not compare and retrieval_mode.startswith("Hybrid")
+        if "rag_legacy_index" not in st.session_state:
+            st.warning("Re-index the uploaded PDFs to enable the updated QA table index.")
+            st.stop()
+        if hybrid and "rag_bm25" not in st.session_state:
+            st.session_state["rag_bm25"] = BM25Index(st.session_state["rag_chunks"])
+        retrieval_start = perf_counter()
         sources = find_sources(
-            question, st.session_state["rag_index"],
-            st.session_state["rag_chunks"], compare=compare,
+            question, st.session_state["rag_index" if hybrid else "rag_legacy_index"],
+            st.session_state["rag_chunks" if hybrid else "rag_legacy_chunks"], compare=compare,
+            bm25=st.session_state.get("rag_bm25"), hybrid=hybrid,
         )
+        retrieval_seconds = perf_counter() - retrieval_start
+        if not compare:
+            st.caption(f"Retrieval: {retrieval_seconds:.3f} s | {len(sources)} passages | "
+                       f"{retrieval_mode} | {sum(len(s['text'].split()) for s in sources)} evidence words")
+        if retrieval_only:
+            show_sources(sources)
+            st.info("Retrieval only: no Gemini request was made.")
+            st.stop()
         client = genai.Client(api_key=api_key)
         with st.spinner("Analyzing retrieved evidence with Gemini..."):
             if compare:
@@ -407,9 +515,14 @@ if submitted:
                 report.findings.extend(added_findings)
                 direct_ids = {id(item) for item in added_findings}
             else:
+                generation_start = perf_counter()
                 answer = ask_question(question, sources, client)
+                generation_seconds = perf_counter() - generation_start
 
         if not compare:
+            st.caption(f"Gemini request: {generation_seconds:.2f} s | "
+                       f"Retrieval + Gemini: {retrieval_seconds + generation_seconds:.2f} s "
+                       "(excludes indexing, client setup and UI rendering)")
             st.subheader("Answer")
             st.markdown(answer)
             invalid_refs = sorted(
