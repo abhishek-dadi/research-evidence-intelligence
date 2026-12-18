@@ -1,0 +1,17 @@
+paper_key,model_key,dataset_key,metric_key,expected_value,original_pdf_page,source_table,notes
+yolo,full_attention,binary,f1,0.9779,14 or 21,Table 6 or 8,Same full model appears in both general metrics and ablation table
+yolo,baseline,binary,f1,0.9032,14 or 21,Table 6 or 8,Same baseline appears in both general metrics and ablation table
+yolo,resnet18,binary,f1,0.9529,14,Table 6,Macro average F1
+yolo,efficientnet,binary,f1,0.9505,14,Table 6,Macro average F1
+yolo,multiscale,binary,f1,0.9634,21,Table 8,Ablation variant B
+yolo,baseline,eight_class,f1,0.8954,15 or 21,Table 7 or 9,Macro average F1
+yolo,multiscale,eight_class,f1,0.9087,21,Table 9,Ablation variant B
+yolo,full_attention,eight_class,f1,0.9233,15 or 21,Table 7 or 9,Macro average F1
+rcnn,ours,tupac2016,f1,0.736,3,Table 1,Original proposed method
+rcnn,lunit,tupac2016,f1,0.652,3,Table 1,Table 1 does not establish color normalization for Lunit
+rcnn,ibm_research,tupac2016,f1,0.648,3,Table 1,Previously reported comparator
+rcnn,contextvision,tupac2016,f1,0.616,3,Table 1,Previously reported comparator
+rcnn,cuhk,tupac2016,f1,0.601,3,Table 1,Previously reported comparator
+rcnn,casnn,icpr2014,f1,0.482,3,Table 2,Previously reported comparator
+rcnn,deepmitosis,icpr2014,f1,0.572,3,Table 2,Previously reported comparator
+rcnn,ours,icpr2014,f1,0.585,3,Table 2,Original proposed method
