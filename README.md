@@ -110,6 +110,17 @@ The comparison and answer scores below were recorded **before** hybrid retrieval
 
 `papers` is a folder holding the three corpus PDFs, with `Survey`, `RCNN` and `YOLO` in their filenames. A retrieved page is a proxy: it does not show that the passage contains the answer.
 
+Results on the three-paper corpus (20 questions, 172 passages, 170-word chunks):
+
+| Method | All needed pages in top 4 | All needed pages in top 12 | MRR@12 |
+| --- | ---: | ---: | ---: |
+| FAISS only | 14/20 | 18/20 | 0.593 |
+| BM25 only | 19/20 | 19/20 | 0.942 |
+| RRF (FAISS + BM25) | 18/20 | 19/20 | 0.850 |
+| RRF + table rules (app default) | 18/20 | 20/20 | 0.752 |
+
+BM25 alone ranked the right page highest on this set, probably because the questions reuse exact names from the papers. Adding BM25 to FAISS clearly helped. The table rules found the one remaining question within 12 passages but lowered MRR. With 20 questions, a one-question difference is not meaningful.
+
 ### Structured comparison
 
 A development reference set of 16 manually checked, distinct F1 findings was curated from research tables in a three-paper breast histopathology corpus.
