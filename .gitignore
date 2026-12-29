@@ -22,3 +22,5 @@ research_comparison.csv
 .vscode/
 .DS_Store
 Thumbs.db
+evaluation/retrieval_report_*.csv
+papers/

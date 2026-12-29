@@ -4,3 +4,5 @@ google-genai
 sentence-transformers>=6.3.0
 faiss-cpu>=1.16.0
 numpy
+pandas
+pydantic

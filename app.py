@@ -12,19 +12,15 @@ import re
 from time import perf_counter
 import unicodedata
 
-import faiss
-import numpy as np
 import pandas as pd
-import pymupdf
 import streamlit as st
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
-from sentence_transformers import SentenceTransformer
 from rei_table_completion import complete_table_findings
-from rei_retrieval import BM25Index, reciprocal_rank_fusion, select_qa_evidence
+from rei_pipeline import build_index, extract_chunks, find_sources
+from rei_retrieval import BM25Index
 
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 # Keep the model that worked in your previous version.
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
@@ -49,246 +45,6 @@ class Finding(BaseModel):
 class Comparison(BaseModel):
     findings: list[Finding]
     comparison_note: str
-
-
-@st.cache_resource(show_spinner="Loading embedding model...")
-def get_embedder():
-    return SentenceTransformer(EMBEDDING_MODEL)
-
-
-def make_chunks(text, words_per_chunk=170, overlap_words=35):
-    words = text.split()
-    step = words_per_chunk - overlap_words
-    return [
-        " ".join(words[i:i + words_per_chunk])
-        for i in range(0, len(words), step)
-        if len(words[i:i + words_per_chunk]) >= 15
-    ]
-
-
-def summarize_result_table(page, table, pdf_page, table_number):
-    """Build one compact source excerpt per model-results table.
-
-    In scientific result tables, the model name often appears only on the
-    first row of a group. Subsequent 'Macro Avg' rows contain the score.
-    Preserve that association explicitly before retrieval.
-    """
-    rows = table.extract()
-    if len(rows) < 2:
-        return None
-    headers = [str(x or "").strip().replace("\n", " ") for x in rows[0]]
-    compact_headers = [re.sub(r"[^a-z0-9]", "", x.lower()) for x in headers]
-    if not any("f1" in h or "fscore" in h for h in compact_headers):
-        return None
-    if not any("model" in h or "method" in h for h in compact_headers):
-        # Exclude cross-validation tables that don't identify individual models;
-        # those can still be found via ordinary question answering.
-        return None
-
-    model_idx = next(i for i, h in enumerate(compact_headers)
-                     if "model" in h or "method" in h)
-    class_idx = next((i for i,h in enumerate(compact_headers) if h == "class"), None)
-    metric_idx = next(i for i,h in enumerate(compact_headers)
-                      if "f1" in h or "fscore" in h)
-    # Find the nearest numbered table caption on the SAME page. In two-column
-    # papers the caption may appear above or below the actual table.
-    matches = []
-    for n in range(1, 31):
-        for target in page.search_for(f"Table {n}"):
-            b = pymupdf.Rect(table.bbox)
-            dy = min(abs(target.y0 - b.y1), abs(target.y1 - b.y0))
-            dx = abs((target.x0 + target.x1) / 2 - (b.x0 + b.x1) / 2)
-            if dy < 125 and dx < page.rect.width / 3:
-                matches.append((dy + dx * 0.1, n, target))
-    if matches:
-        _, table_number, target = min(matches, key=lambda x: x[0])
-        caption_clip = pymupdf.Rect(
-            max(0, table.bbox[0] - 4), max(0, target.y0 - 3),
-            min(page.rect.width, table.bbox[2] + 4),
-            min(page.rect.height, target.y1 + 23),
-        )
-        caption = " ".join(page.get_text("text", clip=caption_clip, sort=True).split())
-    else:
-        caption = f"Table {table_number} (caption not located)"
-    caption = caption[:250]
-    result_lines = []
-    active_model = ""
-    for row in rows[1:]:
-        cells = [str(x or "").strip().replace("\n", " ") for x in row]
-        if len(cells) <= max(model_idx, metric_idx):
-            continue
-        if cells[model_idx]:
-            active_model = cells[model_idx]
-        value = cells[metric_idx]
-        if not active_model or not re.fullmatch(r"(?:0|1)(?:\.\d+)?", value):
-            continue
-        if class_idx is not None:
-            # Comparison of models uses macro-average, not individual classes.
-            if "macro" not in cells[class_idx].casefold():
-                continue
-            details = f"Model={active_model} | Class=Macro Avg | Macro F1-Score={value}"
-        else:
-            details = f"Model={active_model} | F1-Score={value}"
-        result_lines.append(details)
-
-    if not result_lines:
-        return None
-    return (
-        f"[STRUCTURED TABLE, PDF page {pdf_page}, table {table_number}]\n"
-        f"CAPTION: {caption}\n"
-        f"HEADERS: {' | '.join(headers)}\n"
-        + "\n".join(result_lines)
-    )
-
-
-def qa_table_excerpts(table, summary):
-    """Preserve model groups, class labels and all metric columns for QA.
-
-    Use the existing detected table caption; do not infer a model or dataset
-    from another table. Forward-fill only model labels in grouped tables.
-    Long tables are split at model boundaries, never between related cells.
-    """
-    rows = table.extract()
-    if len(rows) < 2:
-        return []
-    headers = [" ".join(str(x or "").split()) for x in rows[0]]
-    keys = [re.sub(r"[^a-z0-9]", "", x.casefold()) for x in headers]
-    model_idx = next((i for i, x in enumerate(keys) if "model" in x or "method" in x), None)
-    if model_idx is None:
-        return []
-    groups = []
-    active_model = ""
-    lines = []
-    for row in rows[1:]:
-        cells = [" ".join(str(x or "").split()) for x in row]
-        if len(cells) != len(headers):
-            continue
-        if cells[model_idx] and cells[model_idx] != active_model:
-            if lines:
-                groups.append(lines)
-            active_model, lines = cells[model_idx], []
-        if not active_model:
-            continue
-        cells[model_idx] = active_model
-        # Keep each reported field on the same line as its model and class.
-        lines.append(" | ".join(f"{h}={v}" for h, v in zip(headers, cells) if h and v))
-    if lines:
-        groups.append(lines)
-    if not groups:
-        return []
-    prefix = summary.split("\nHEADERS:", 1)[0].replace("[STRUCTURED TABLE", "[QA TABLE")
-    prefix += "\nHEADERS: " + " | ".join(headers) + "\n"
-    # Small tables stay intact so multi-model questions retrieve both rows.
-    # For long tables, keep complete model groups in separate excerpts.
-    all_lines = [line for group in groups for line in group]
-    if len((prefix + "\n".join(all_lines)).split()) <= 360:
-        return [prefix + "\n".join(all_lines)]
-    return [prefix + "\n".join(group) for group in groups]
-
-
-def extract_chunks(uploaded_files):
-    """Make normal semantic chunks AND compact result-table excerpts."""
-    chunks = []
-    for uploaded in uploaded_files:
-        content = uploaded.getvalue()
-        if len(content) > 15 * 1024 * 1024:
-            raise ValueError(f"{uploaded.name}: PDF must be under 15 MB")
-        with pymupdf.open(stream=content, filetype="pdf") as doc:
-            if len(doc) > 40:
-                raise ValueError(f"{uploaded.name}: maximum 40 pages per PDF")
-            for page_number, page in enumerate(doc, start=1):
-                page_text = page.get_text("text", sort=False)
-                for passage in make_chunks(page_text):
-                    chunks.append({
-                        "source": uploaded.name,
-                        "page": page_number,
-                        "text": passage,
-                        "kind": "text",
-                    })
-                if not re.search(r"\btable\s*\d+\b", page_text, flags=re.I):
-                    continue
-                try:
-                    tables = page.find_tables().tables
-                except Exception:
-                    tables = []
-                for table_number, table in enumerate(tables, start=1):
-                    # Compact model and metric evidence is selected for comparisons
-                    # irrespective of its FAISS rank. This prevents Table 6/8/9
-                    # from being dropped just because other passages rank higher.
-                    excerpt = summarize_result_table(page, table, page_number, table_number)
-                    if excerpt:
-                        chunks.append({
-                            "source": uploaded.name,
-                            "page": page_number,
-                            "text": excerpt,
-                            "kind": "result_table",
-                        })
-                        for qa_excerpt in qa_table_excerpts(table, excerpt):
-                            chunks.append({
-                                "source": uploaded.name,
-                                "page": page_number,
-                                "text": qa_excerpt,
-                                "kind": "qa_table",
-                            })
-    return chunks
-
-
-def build_index(chunks):
-    vectors = get_embedder().encode(
-        [item["text"] for item in chunks],
-        convert_to_numpy=True,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    ).astype("float32")
-    index = faiss.IndexFlatIP(vectors.shape[1])
-    index.add(vectors)
-    return index
-
-
-def find_sources(question, index, chunks, compare=False, bm25=None, hybrid=False):
-    """QA optionally fuses dense and sparse rankings; comparisons are unchanged."""
-    search_question = question if not compare else question + " model dataset F1 comparison table"
-    vector = get_embedder().encode(
-        [search_question], convert_to_numpy=True, normalize_embeddings=True
-    ).astype("float32")
-    limit = min(30 if hybrid else 12, len(chunks)) if not compare else len(chunks)
-    scores, indices = index.search(vector, limit)
-    ranked = [
-        {**chunks[int(idx)], "score": float(score)}
-        for idx, score in zip(indices[0], scores[0]) if idx >= 0
-    ]
-    if not compare and hybrid:
-        if bm25 is None:
-            raise ValueError("Build the BM25 index first.")
-        dense = [(int(idx), float(score)) for idx, score in zip(indices[0], scores[0]) if idx >= 0]
-        sparse = bm25.search(question, limit=30)
-        dense_scores, sparse_scores = dict(dense), dict(sparse)
-        fused = reciprocal_rank_fusion(dense, sparse, limit=60)
-        fused = select_qa_evidence(question, chunks, fused, dense, sparse, bm25)
-        selected = [
-            {**chunks[idx], "score": rrf_score, "score_type": "RRF",
-             "dense_score": dense_scores.get(idx), "bm25_score": sparse_scores.get(idx)}
-            for idx, rrf_score in fused
-        ]
-    elif not compare:
-        selected = ranked[:12]
-    else:
-        # Table coverage is deterministic for this F1 comparison. Semantic
-        # similarity is not a reliable way of choosing a few large result tables.
-        # Cap to 12 tables in total to avoid oversized prompts with many PDFs.
-        result_tables = [x for x in ranked if x.get("kind") == "result_table"]
-        selected = result_tables[:12]
-        # Add at most one contextual paragraph per paper (no extra API call).
-        papers = list(dict.fromkeys(c["source"] for c in chunks))
-        for paper in papers:
-            paragraph = next((x for x in ranked
-                              if x["source"] == paper and x.get("kind") == "text"), None)
-            if paragraph is not None:
-                selected.append(paragraph)
-        # If a file has no readable results table, its paragraph still appears,
-        # but lack of extracted results is NOT proof that the paper has none.
-
-    return [{**item, "ref": f"S{i+1}"} for i, item in enumerate(selected)]
 
 
 def make_context(sources):
@@ -387,8 +143,7 @@ def check_finding(finding, sources_by_id):
 def show_sources(sources):
     st.subheader("Retrieved excerpts")
     for src in sources:
-        label = (f"RRF {src['score']:.4f}" if src.get("score_type") == "RRF"
-                 else f"similarity {src['score']:.2f}")
+        label = f"{src.get('score_type', 'similarity')} {src['score']:.3f}"
         with st.expander(
             f"[{src['ref']}] {src['source']} | PDF page {src['page']} | {src.get('kind', 'text')} | {label}"
         ):
@@ -426,14 +181,6 @@ if st.button("1. Index uploaded papers", type="primary"):
                 if not chunks:
                     raise ValueError("No selectable text found. Scanned PDFs are unsupported.")
                 index = build_index(chunks)
-                legacy_chunks = [c for c in chunks if c.get("kind") != "qa_table"]
-                # Reuse the normalized vectors instead of embedding twice.
-                keep = [i for i, c in enumerate(chunks) if c.get("kind") != "qa_table"]
-                legacy_vectors = np.ascontiguousarray(np.stack([index.reconstruct(i) for i in keep]), dtype="float32")
-                legacy_index = faiss.IndexFlatIP(legacy_vectors.shape[1])
-                legacy_index.add(legacy_vectors)
-                st.session_state["rag_legacy_chunks"] = legacy_chunks
-                st.session_state["rag_legacy_index"] = legacy_index
                 bm25 = BM25Index(chunks)
                 st.session_state["rag_bm25"] = bm25
                 st.session_state["rag_chunks"] = chunks
@@ -460,10 +207,16 @@ if files and [f.name for f in files] != indexed_files:
 
 mode = st.radio("Choose task", ["Question answering", "Compare research papers"], horizontal=True)
 compare = mode == "Compare research papers"
-retrieval_mode = "FAISS only (baseline)"
+QA_LABELS = {
+    "Hybrid + table rules": "hybrid",
+    "RRF (FAISS + BM25)": "rrf",
+    "BM25 only": "bm25",
+    "FAISS only": "faiss",
+}
+method_label = "Hybrid + table rules"
 retrieval_only = False
 if not compare:
-    retrieval_mode = st.radio("QA retrieval method", ["Hybrid (FAISS + BM25 + RRF)", "FAISS only (baseline)"], horizontal=True)
+    method_label = st.radio("QA retrieval method", list(QA_LABELS), horizontal=True)
     retrieval_only = st.checkbox("Inspect retrieval only (no Gemini call)")
 with st.form("analysis_form"):
     default = (
@@ -483,22 +236,19 @@ if submitted:
         st.stop()
 
     try:
-        hybrid = not compare and retrieval_mode.startswith("Hybrid")
-        if "rag_legacy_index" not in st.session_state:
-            st.warning("Re-index the uploaded PDFs to enable the updated QA table index.")
-            st.stop()
-        if hybrid and "rag_bm25" not in st.session_state:
-            st.session_state["rag_bm25"] = BM25Index(st.session_state["rag_chunks"])
         retrieval_start = perf_counter()
         sources = find_sources(
-            question, st.session_state["rag_index" if hybrid else "rag_legacy_index"],
-            st.session_state["rag_chunks" if hybrid else "rag_legacy_chunks"], compare=compare,
-            bm25=st.session_state.get("rag_bm25"), hybrid=hybrid,
+            question, st.session_state["rag_index"], st.session_state["rag_chunks"],
+            compare=compare, bm25=st.session_state["rag_bm25"],
+            method=QA_LABELS[method_label],
         )
         retrieval_seconds = perf_counter() - retrieval_start
+        if not sources:
+            st.warning("No passage matched this question. BM25 needs at least one shared word; try another method.")
+            st.stop()
         if not compare:
             st.caption(f"Retrieval: {retrieval_seconds:.3f} s | {len(sources)} passages | "
-                       f"{retrieval_mode} | {sum(len(s['text'].split()) for s in sources)} evidence words")
+                       f"{method_label} | {sum(len(s['text'].split()) for s in sources)} evidence words")
         if retrieval_only:
             show_sources(sources)
             st.info("Retrieval only: no Gemini request was made.")

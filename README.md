@@ -1,12 +1,13 @@
 # Research Evidence Intelligence
 
-A Python and Streamlit prototype for evidence-grounded question answering and structured comparison of research papers. It combines semantic retrieval, table-aware PDF extraction and Gemini-based generation, with inspectable page-level sources.
+A Python and Streamlit prototype for evidence-grounded question answering and structured comparison of research papers. It combines hybrid retrieval (FAISS + BM25), table-aware PDF extraction and Gemini-based generation, with inspectable page-level sources.
 
 ## Features
 
 - Upload and index up to three text-based research PDFs.
 - Extract text and supported model-result tables using PyMuPDF.
-- Generate normalized sentence embeddings and retrieve passages using FAISS inner-product similarity.
+- Retrieve passages with FAISS (meaning) and BM25 (exact words), merged with Reciprocal Rank Fusion for question answering.
+- Switch between four retrieval methods (FAISS, BM25, RRF, RRF + table rules) and inspect results without calling Gemini.
 - Ask questions with source IDs and inspect the original retrieved excerpts.
 - Compare reported model, dataset, metric and experimental-setting combinations using structured JSON output.
 - Recover omitted F1 findings from supported PDF table excerpts using deterministic post-processing, without another generation call.
@@ -20,8 +21,10 @@ flowchart TD
     B --> C[Text chunks and structured table excerpts]
     C --> D[Sentence Transformers embeddings]
     D --> E[FAISS index]
+    C --> M[BM25 keyword index]
     Q[User question] --> R[Retrieval and evidence selection]
     E --> R
+    M -->|question answering| R
     R --> G[Gemini API]
     G --> H[Question answering]
     G --> I[Structured comparison]
@@ -62,17 +65,29 @@ Run the application:
 
 Upload public, text-based research PDFs, index the documents, choose question answering or comparison, and enter a question. Embedding model weights may download on first use. Retrieved passages are sent to Gemini; internet access is required for generation. The Gemini model name is configured in `app.py` and may need adjustment depending on API access.
 
+## How question-answering retrieval works
+
+1. FAISS ranks passages by embedding similarity and BM25 ranks them by keyword match; each proposes up to 30.
+2. Reciprocal Rank Fusion merges the two ranked lists using ranks only (constant 60), because their scores use different scales.
+3. For metric questions, places are reserved for table excerpts; for cross-paper questions, each paper keeps a candidate.
+4. The top 12 passages are sent to Gemini.
+
+Comparison mode does not use BM25. It retrieves result tables with FAISS plus one text passage per paper.
+
 ## Repository structure
 
 ```text
 research-rag-assistant/
 ├── app.py
+├── rei_pipeline.py          # PDF extraction, indexing, retrieval
+├── rei_retrieval.py         # BM25, rank fusion, evidence selection
 ├── rei_table_completion.py
 ├── requirements.txt
 ├── .gitignore
 ├── .streamlit/
 │   └── secrets.toml.example
 ├── evaluation/
+│   ├── retrieval_eval.py
 │   ├── rei_audit_v2.py
 │   ├── rei_gold_reference.csv
 │   └── rei_qa_benchmark.csv
@@ -82,6 +97,18 @@ research-rag-assistant/
 Local secrets, virtual environments, downloaded PDFs and generated evaluation CSVs are excluded from Git.
 
 ## Evaluation
+
+The comparison and answer scores below were recorded **before** hybrid retrieval and the current page-text extraction were added, and have not been rerun.
+
+### Retrieval only
+
+`evaluation/retrieval_eval.py` checks whether the pages listed in the benchmark reach the top 4 and top 12 passages, for all four retrieval methods, with no Gemini calls. All methods search the same passages.
+
+```powershell
+.\.venv\Scripts\python.exe evaluation\retrieval_eval.py papers
+```
+
+`papers` is a folder holding the three corpus PDFs, with `Survey`, `RCNN` and `YOLO` in their filenames. A retrieved page is a proxy: it does not show that the passage contains the answer.
 
 ### Structured comparison
 
@@ -108,7 +135,7 @@ The auditor writes `rei_audit_report.csv` in the working directory.
 
 ### Question answering baseline
 
-A separate 20-question, manually scored benchmark on the same three-paper corpus produced **13/20 fully correct answers (65%)** under a strict complete-answer rubric. It tests numerical extraction, methods, cross-paper interpretation and appropriate abstention. Retrieval success, citation support and response latency have not yet been independently scored. `evaluation/rei_qa_benchmark.csv` contains the questions, expected answers and fields for recording results.
+A separate 20-question, manually scored benchmark on the same three-paper corpus produced **13/20 fully correct answers (65%)** under a strict complete-answer rubric. It tests numerical extraction, methods, cross-paper interpretation and appropriate abstention. Citation support and response latency have not yet been scored. `evaluation/rei_qa_benchmark.csv` contains the questions, expected answers and fields for recording results.
 
 The reference corpus contains the following papers (obtain authorized copies separately):
 
@@ -119,8 +146,11 @@ The reference corpus contains the following papers (obtain authorized copies sep
 ## Limitations and future work
 
 - Text and table parsing may fail for scanned PDFs, complex tables and unusual layouts.
+- Table excerpts need a single header row, a model or method column and an F1 column; multi-row (nested) headers are not supported.
+- The embedding model reads only the first 256 word pieces of a passage, so long passages are partly ignored by FAISS (BM25 reads all of it).
+- The retrieval rules have only been checked on a small three-paper corpus; held-out questions are needed to confirm them.
 - Table completion is specialized for supported model/dataset F1 table formats, not a universal research-data extractor.
 - Evidence matching and citation IDs improve traceability but do not establish that claims are scientifically valid.
 - The small development corpus is not representative of all research domains; comparison coverage does not imply question-answering accuracy.
-- Semantic retrieval can miss relevant evidence or mix results from different studies. Future work includes lexical retrieval, better context preservation and evaluation on held-out questions.
+- Retrieval can miss relevant evidence or mix results from different studies. Future work includes a reranker, better context preservation and evaluation on held-out questions.
 - Gemini generation introduces network dependency and latency. No production latency benchmark has been conducted.
